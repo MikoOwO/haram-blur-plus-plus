@@ -8,6 +8,9 @@
         return sr;
     };
     // Rules written by a script leave no trace in the page either. One notice per script run, before the next paint.
+    // Drawn icons and fonts, which style libraries write all the time, can wait for the next regular reading.
+    const FONTS = /@font-face\s*\{[^}]*\}/gi;
+    const PICTURE = /url\((?!\s*["']?(?:data:image\/svg|#))/i;
     let told = false;
     const tell = () => {
         told = false;
@@ -17,7 +20,7 @@
         const write = CSSStyleSheet.prototype[name];
         CSSStyleSheet.prototype[name] = { [name](...args) {
             const out = write.apply(this, args);
-            if (!told && String(args[0]).includes("url(")) {
+            if (!told && PICTURE.test(String(args[0]).replace(FONTS, ""))) {
                 told = true;
                 queueMicrotask(tell);
             }

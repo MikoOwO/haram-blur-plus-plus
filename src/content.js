@@ -39,7 +39,8 @@
         scan(document);
         runBg();
     };
-    const imagesOn = () => loaded && active() && settings.images;
+    // Until the settings are read, images are treated as if everything were on, and nothing is revealed.
+    const imagesOn = () => active() && settings.images;
     const videosOn = () => loaded && active() && settings.videos;
 
     // ---------- link to the detector ----------
@@ -145,7 +146,7 @@
     const decide = (el) => {
         const st = state.get(el);
         if (!imagesOn()) return release(el, st);
-        if (!st?.found) return mark(el, null);
+        if (!loaded || !st?.found) return mark(el, null);
         // Never reveal an <img> that is still loading: what will appear may not be what was judged.
         if (isImg(el) && (!el.complete || st.waiting)) return mark(el, null);
         if (st.peek) return mark(el, "peek");
@@ -395,7 +396,7 @@
     const NO_BOX = new Set("script style link meta head title base br video canvas source track template noscript param".split(" "));
     const decideBg = (el) => {
         const b = bg.get(el);
-        const v = !b.found ? "wait" : b.found.some((f) => HB.regions(f, settings)) ? "no" : "ok";
+        const v = !loaded || !b.found ? "wait" : b.found.some((f) => HB.regions(f, settings)) ? "no" : "ok";
         if (el.getAttribute("data-hb-bg") !== v) el.setAttribute("data-hb-bg", v);
         el.toggleAttribute("data-hb-content", b.content && v !== "ok");
     };
@@ -474,18 +475,27 @@
     const GRID = 8;
     const bgQueue = new Set();
     let bgLater = false;
-    const onScreen = () => {
+    const roots = new WeakMap(); // host -> its shadow root
+    const onScreen = (dx = 0.5, dy = 0.5) => {
         const found = new Set();
         for (let i = 0; i < GRID * GRID; i++) {
-            const x = (((i % GRID) + 0.5) / GRID) * innerWidth;
-            const y = ((Math.floor(i / GRID) + 0.5) / GRID) * innerHeight;
-            for (const el of document.elementsFromPoint(x, y)) found.add(el);
+            const x = (((i % GRID) + dx) / GRID) * innerWidth;
+            const y = ((Math.floor(i / GRID) + dy) / GRID) * innerHeight;
+            const trees = [document];
+            for (const tree of trees)
+                for (const el of tree.elementsFromPoint(x, y)) {
+                    found.add(el);
+                    const sr = roots.get(el);
+                    if (sr && !trees.includes(sr)) trees.push(sr);
+                }
         }
         return found;
     };
+    const PHASES = [[0.5, 0.5], [0, 0], [0, 0.5], [0.5, 0]]; // another set of points each time, so that small boxes are met too
+    let phase = 0;
     // Last resort, for changes that leave no trace in the page (:checked, :hover) and pictures already loaded.
     const sweep = () => {
-        if (imagesOn() && !document.hidden) for (const el of onScreen()) checkBg(el);
+        if (imagesOn() && !document.hidden) for (const el of onScreen(...PHASES[phase++ % 4])) checkBg(el);
     };
     setInterval(sweep, 250);
     let sweeping = 0;
@@ -507,13 +517,23 @@
             setTimeout(() => ((bgLater = false), runBg(true)));
         }
     };
-    const queueBg = (tree) => imagesOn() && tree.querySelectorAll("*").forEach((el) => bgQueue.add(el));
+    // The shadow roots below, and the one of "tree" itself, follow the same outside styles.
+    const queueBg = (tree) => {
+        if (!imagesOn()) return;
+        const own = roots.get(tree);
+        if (own) queueBg(own);
+        for (const el of tree.querySelectorAll("*")) {
+            bgQueue.add(el);
+            const sr = roots.get(el);
+            if (sr) queueBg(sr);
+        }
+    };
     // What is inside may depend on this element: at once, then at most every INSIDE_MS.
     const FEW = 200; // cheap enough to read every time
     const INSIDE_MS = 100;
     const insideAt = new WeakMap(); // element -> time of the next allowed reading
     const queueInside = (el) => {
-        if (!imagesOn() || !el.firstElementChild) return;
+        if (!imagesOn() || !(el.firstElementChild || roots.has(el))) return;
         if (el.getElementsByTagName("*").length < FEW) return queueBg(el);
         const now = performance.now();
         const next = insideAt.get(el) || 0;
@@ -528,14 +548,8 @@
             runBg();
         }, next - now);
     };
-    const rootRefs = new Set();
     const queueAll = () => {
         queueBg(document);
-        for (const ref of rootRefs) {
-            const sr = ref.deref();
-            if (sr) queueBg(sr);
-            else rootRefs.delete(ref);
-        }
         runBg();
     };
     // Sent by shadow.js when a script writes a style rule that holds an address.
@@ -683,7 +697,7 @@
             }
             if (!MEDIA.has(name)) {
                 if (imagesOn()) bgQueue.add(el);
-                if (STATES.test(name)) queueInside(el);
+                if (STATES.test(name) || roots.has(el)) queueInside(el);
                 continue;
             }
             if (name === "data-hb") {
@@ -707,13 +721,11 @@
 
     // Page styles do not reach shadow roots, so each one gets its own copy of the rules.
     const HOSTS = new Set("article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span".split(" "));
-    const roots = new WeakSet();
     const enterShadow = (host) => {
         if (!host.localName?.includes("-") && !HOSTS.has(host.localName)) return;
         const sr = chrome.dom?.openOrClosedShadowRoot?.(host);
-        if (!sr || roots.has(sr)) return;
-        roots.add(sr);
-        rootRefs.add(new WeakRef(sr));
+        if (!sr || roots.has(host)) return;
+        roots.set(host, sr);
         const style = document.createElement("style");
         style.textContent = HB.SHADOW_CSS;
         const keep = () => style.parentNode === sr || sr.prepend(style);
