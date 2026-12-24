@@ -14,6 +14,7 @@
             input[type="range"] { width: 100%; accent-color: #4fb286; margin: 8px 0 4px; }
             .muted { color: #97a3b2; font-size: 12.5px; }
             b { font-weight: 600; }
+            select { background: #1c222b; color: inherit; border: 1px solid #37414e; border-radius: 6px; padding: 4px 6px; font: inherit; }
             main.off { opacity: 0.4; }
         </style>
     </head>
@@ -33,6 +34,12 @@
                 <div class="muted" id="levelInfo"></div>
             </section>
             <section>
+                <label class="row">Zone floutée
+                    <select id="partial">
+                        <option value="">Toute l'image</option>
+                        <option value="1">Seulement la personne</option>
+                    </select>
+                </label>
                 <label class="row">Flouter les images<input type="checkbox" id="images" /></label>
                 <label class="row">Flouter les vidéos<input type="checkbox" id="videos" /></label>
                 <label class="row">Flouter aussi les hommes<input type="checkbox" id="men" /></label>
@@ -43,6 +50,8 @@
             <section>
                 <label for="delay">Différé vidéo : <b id="delayText"></b></label>
                 <input type="range" id="delay" min="200" max="1500" step="50" />
+                <label for="hold">Attente avant de déflouter une vidéo : <b id="holdText"></b></label>
+                <input type="range" id="hold" min="0" max="1000" step="50" />
                 <label for="blur">Force du flou : <b id="blurText"></b></label>
                 <input type="range" id="blur" min="10" max="80" step="2" />
             </section>

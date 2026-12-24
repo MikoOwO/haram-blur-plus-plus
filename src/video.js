@@ -2,7 +2,6 @@
 // A frame is shown clear only if the checked samples just before AND just after it are both clean,
 // and at least one frame of its own shot has been checked.
 (() => {
-    const HOLD_MS = 700; // stay blurred this long after the last positive sample
     const MAX_DELAY = 1500;
     const MAX_INFLIGHT = 2;
     const CUT = 14; // mean change per channel (0-255) that counts as a new shot
@@ -14,7 +13,7 @@
             this.v = video;
             this.api = api; // { settings(), send(msg) }
             this.frames = []; // waiting to be shown: { t, bmp, sample }
-            this.samples = []; // checked: { t, bad }
+            this.samples = []; // checked: { t, shot, found }
             this.epoch = 0;
             this.inflight = 0;
             this.extra = 0; // delay added when this machine cannot keep up
@@ -145,14 +144,14 @@
                     .send({ t: "hb-frame", px, w, h })
                     .then((res) => {
                         if (epoch !== this.epoch) return;
-                        if (!res?.scores) {
+                        if (!res?.found) {
                             f.sample = undefined; // not checked: stays blurred, will be retried
                             return new Promise((r) => setTimeout(r, 300));
                         }
                         videoSize = res.size || videoSize;
                         const ms = performance.now() - sent;
                         this.stats.ms = this.stats.ms ? this.stats.ms * 0.9 + ms * 0.1 : ms;
-                        f.sample.scores = res.scores;
+                        f.sample.found = res.found;
                         this.samples.push(f.sample);
                         this.samples.sort((a, b) => a.t - b.t);
                     })
@@ -163,19 +162,30 @@
             }
         }
 
-        // "clean" | "bad" | "unknown"
+        // What to hide on a frame: null (nothing), "all", a list of boxes, or "unknown" (not checked yet).
         verdict({ t, shot }) {
             const s = this.api.settings();
-            let before, after, seen;
+            let before, after;
+            const near = new Set();
             for (const x of this.samples) {
-                const bad = HB.mustBlur(x.scores, s);
-                if (bad && x.t <= t && x.t > t - HOLD_MS) return "bad";
-                if (x.shot === shot) seen = true;
-                if (x.t <= t) before = { bad };
-                if (x.t >= t && !after) after = { bad };
+                if (x.with !== s) Object.assign(x, { with: s, hide: HB.regions(x.found, s) });
+                if (x.t <= t && x.shot === shot) {
+                    before = x;
+                    if (x.t > t - s.hold) near.add(x);
+                }
+                if (x.t >= t && !after) after = x;
             }
-            if (after?.bad) return "bad";
-            return before && after && seen ? "clean" : "unknown";
+            if (!before || !after) return "unknown";
+            // The next checked frame belongs to another shot: this one ends unchecked, so play safe.
+            if (after.shot !== shot && after.hide) return "all";
+            near.add(before);
+            if (after.shot === shot) near.add(after);
+            const hits = [...near].filter((x) => x.hide);
+            if (!hits.length) return null;
+            if (hits.some((x) => x.hide === "all")) return "all";
+            // People move between two checks: the wider the gap, the wider the margin.
+            this.pad = 0.1 + Math.min(0.3, (after.t - before.t) / 1000);
+            return hits.flatMap((x) => x.hide);
         }
 
         // ---- show ----
@@ -193,13 +203,12 @@
             if (f) {
                 this.last?.bmp.close();
                 this.last = f;
-                this.paint(f);
             } else if (!this.last) return;
             // Re-evaluated on every tick, so a paused frame clears as soon as it is checked.
             const v = this.verdict(this.last);
             if (f) {
                 this.stats.shown++;
-                if (v !== "clean") this.stats.blurred++;
+                if (v) this.stats.blurred++;
                 if (v === "unknown") this.stats.unknown++;
                 this.late = this.late * 0.95 + (v === "unknown" ? 0.05 : 0);
                 if (this.late > 0.3 && this.delay < MAX_DELAY) {
@@ -208,18 +217,22 @@
                     this.setAudioDelay();
                 }
             }
-            for (const c of [this.screen, this.full]) c?.toggleAttribute("data-hb-dirty", v !== "clean");
+            for (const c of [this.screen, this.full]) c?.toggleAttribute("data-hb-dirty", typeof v === "string");
+            const boxes = Array.isArray(v) ? v : [];
+            const key = boxes.join("|");
+            if (f || key !== this.painted) this.paint(this.last, boxes);
+            this.painted = key;
             // Keep one sample older than what is on screen, plus the hold window.
-            const old = this.last.t - HOLD_MS - 200;
+            const old = this.last.t - this.api.settings().hold - 200;
             while (this.samples.length > 2 && this.samples[1].t < old) this.samples.shift();
         }
 
-        paint(f) {
+        paint(f, boxes) {
             const c = this.isFull ? this.full : this.screen;
             const g = this.isFull ? this.fullCtx : this.ctx;
             if (c.width !== f.bmp.width || c.height !== f.bmp.height)
                 Object.assign(c, { width: f.bmp.width, height: f.bmp.height });
-            g.drawImage(f.bmp, 0, 0);
+            HB.drawCovered(g, f.bmp, c.width, c.height, boxes, this.api.settings(), this.pad);
         }
 
         start() {
@@ -267,7 +280,8 @@
         onFullscreen() {
             this.isFull = !!this.full && document.fullscreenElement === this.v;
             this.full?.toggleAttribute("data-hb-show", this.isFull);
-            if (this.last) this.paint(this.last);
+            this.painted = null; // redraw on the canvas now in use
+            this.full?.setAttribute("data-hb-dirty", "");
         }
 
         // ---- sound: delayed by the same amount ----

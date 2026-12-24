@@ -3,6 +3,8 @@ import * as ort from "../vendor/ort.webgpu.min.mjs";
 const url = (p) => chrome.runtime.getURL(p);
 const IMAGE_SIZE = 640;
 const VIDEO_BUDGET_MS = 45;
+const FLOOR = 0.015; // below every sensitivity level
+const SAME = 0.7;
 const CACHE_MAX = 4000;
 
 ort.env.wasm.wasmPaths = url("vendor/");
@@ -28,10 +30,37 @@ const pixelsToTensor = (rgba, w, h, W = w, H = h) => {
     return new ort.Tensor("float32", out, [1, 3, H, W]);
 };
 
-const people = async (tensor) => {
-    const { scores } = await session.run({ images: tensor });
-    const [w, m, p] = scores.data;
-    return { w, m, p };
+// Joins boxes that describe the same person, keeping the outer edges and the best scores.
+const join = (boxes) => {
+    const out = [];
+    for (const b of boxes.sort((a, c) => Math.max(c[4], c[5], c[6]) - Math.max(a[4], a[5], a[6]))) {
+        const same = out.find((o) => {
+            const iw = Math.min(o[2], b[2]) - Math.max(o[0], b[0]);
+            const ih = Math.min(o[3], b[3]) - Math.max(o[1], b[1]);
+            if (iw <= 0 || ih <= 0) return false;
+            const area = (r) => (r[2] - r[0]) * (r[3] - r[1]);
+            return (iw * ih) / (area(o) + area(b) - iw * ih) > SAME;
+        });
+        if (!same) out.push(b);
+        else
+            for (let i = 0; i < 7; i++) same[i] = i < 2 ? Math.min(same[i], b[i]) : Math.max(same[i], b[i]);
+    }
+    return out;
+};
+
+// w, h: size of the real picture inside the tensor.
+const people = async (tensor, w, h) => {
+    const { found } = await session.run({ images: tensor });
+    const d = found.data;
+    const n = found.dims[2];
+    const boxes = [];
+    for (let i = 0; i < n; i++) {
+        const s = [d[4 * n + i], d[5 * n + i], d[6 * n + i]];
+        if (Math.max(...s) < FLOOR) continue;
+        const [x, y, bw, bh] = [d[i], d[n + i], d[2 * n + i] / 2, d[3 * n + i] / 2];
+        boxes.push([(x - bw) / w, (y - bh) / h, (x + bw) / w, (y + bh) / h, ...s]);
+    }
+    return { boxes: join(boxes) };
 };
 
 const loadDetector = async () => {
@@ -47,9 +76,9 @@ const loadDetector = async () => {
             for (const size of [640, 448, 320]) {
                 const h = Math.ceil((size * 9) / 16 / 32) * 32;
                 const blank = new Uint8ClampedArray(size * h * 4);
-                await people(pixelsToTensor(blank, size, h));
+                await people(pixelsToTensor(blank, size, h), size, h);
                 const t = performance.now();
-                for (let i = 0; i < 3; i++) await people(pixelsToTensor(blank, size, h));
+                for (let i = 0; i < 3; i++) await people(pixelsToTensor(blank, size, h), size, h);
                 info.ms = Math.round((performance.now() - t) / 3);
                 info.videoSize = size;
                 if (info.ms <= VIDEO_BUDGET_MS) break;
@@ -131,18 +160,21 @@ const analyseBitmap = async (bmp) => {
     ctx.fillRect(0, 0, w, h);
     ctx.drawImage(bmp, 0, 0, w, h);
     const px = ctx.getImageData(0, 0, w, h).data;
-    const s = await people(pixelsToTensor(px, w, h, IMAGE_SIZE, IMAGE_SIZE));
+    const s = await people(pixelsToTensor(px, w, h, IMAGE_SIZE, IMAGE_SIZE), w, h);
     s.x = nsfw ? await nsfw(bmp).catch((e) => (console.warn("HB nudity check failed", e), 0)) : 0;
     return s;
 };
 
-const analyseImage = async ({ src, blob }) => {
-    if (!blob) {
-        const res = await fetch(src, { credentials: "include", cache: "force-cache" });
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        blob = await res.blob();
-    }
-    if (/svg/.test(blob.type)) return { w: 0, m: 0, p: 0, x: 0 };
+const load = async ({ src, blob }) => {
+    if (blob) return blob;
+    const res = await fetch(src, { credentials: "include", cache: "force-cache" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.blob();
+};
+
+const analyseImage = async (msg) => {
+    const blob = await load(msg);
+    if (/svg/.test(blob.type)) return { boxes: [], x: 0 };
     const bmp = await createImageBitmap(blob);
     try {
         return await enqueue(imageJobs, () => analyseBitmap(bmp));
@@ -166,13 +198,13 @@ const imageScores = (msg) => {
 // ---------- messages ----------
 const handlers = {
     "hb-info": async () => ({ ...info }),
-    "hb-image": async (m) => ({ scores: await imageScores(m) }),
+    "hb-image": async (m) => ({ found: await imageScores(m) }),
     "hb-frame": async ({ px, w, h }) => {
         const pad = (n) => Math.ceil(n / 32) * 32;
-        const scores = await enqueue(videoJobs, () =>
-            people(pixelsToTensor(px, w, h, pad(w), pad(h)))
+        const found = await enqueue(videoJobs, () =>
+            people(pixelsToTensor(px, w, h, pad(w), pad(h)), w, h)
         );
-        return { scores, size: info.videoSize };
+        return { found, size: info.videoSize };
     },
 };
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {

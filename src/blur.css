@@ -1,6 +1,7 @@
 /* Loaded before the page's first paint. Everything is hidden by default;
-   content.js only ever removes the blur (data-hb="ok"). If anything fails, media stays blurred. */
-html:not([data-hb-off]):not([data-hb-noimg]) :is(img, svg image):not([data-hb="ok"]),
+   content.js only ever removes the blur (data-hb="ok"), or narrows it with an inline filter
+   (data-hb="part": if the page wipes that filter, the full blur below applies again). If anything fails, media stays blurred. */
+html:not([data-hb-off]):not([data-hb-noimg]) :is(img, svg image):not([data-hb="ok"], [data-hb="peek"]),
 html:not([data-hb-off]):not([data-hb-novid]) video:not([data-hb="live"], [data-hb="ok"]),
 canvas.hb-screen[data-hb-dirty] {
     filter: blur(var(--hb-blur, 24px)) grayscale(var(--hb-gray, 1)) !important;
