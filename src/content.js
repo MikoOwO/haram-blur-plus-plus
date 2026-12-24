@@ -403,8 +403,8 @@
     const isSmall = (el) => {
         if (el === root || el === document.body) return false; // these paint the whole page
         const { width, height } = el.getBoundingClientRect();
-        const side = Math.min(width, height);
-        return side > 0 && side < MIN_SIDE;
+        // Both sides: a long thin box can be one strip of a photo.
+        return width > 0 && height > 0 && Math.max(width, height) < MIN_SIDE;
     };
     const growing = new ResizeObserver((list) => {
         for (const { target: el } of list) {
@@ -421,7 +421,8 @@
     const pictureStyles = (cs) => [cs.backgroundImage, cs.borderImageSource, cs.content].join(" ");
     const checkBg = (el) => {
         if (NO_BOX.has(el.localName) || el instanceof SVGElement) return;
-        if (el.hasAttribute("data-hb-bg")) el.removeAttribute("data-hb-bg"); // read the site's own value
+        // Read the site's own value, not ours ("ok" changes nothing).
+        if (el.hasAttribute("data-hb-bg") && el.getAttribute("data-hb-bg") !== "ok") el.removeAttribute("data-hb-bg");
         const own = getComputedStyle(el);
         let css = pictureStyles(own);
         let beyond = own.listStyleImage !== "none" && own.display.includes("list-item") ? own.listStyleImage : "";
@@ -442,6 +443,7 @@
                         content ||= !effect.pseudoElement && !!k.content?.includes("url(");
                     }
         if (!(css + beyond).includes("url(")) {
+            el.removeAttribute("data-hb-bg");
             el.removeAttribute("data-hb-content");
             return void bg.delete(el);
         }
@@ -472,16 +474,29 @@
     const GRID = 8;
     const bgQueue = new Set();
     let bgLater = false;
+    const onScreen = () => {
+        const found = new Set();
+        for (let i = 0; i < GRID * GRID; i++) {
+            const x = (((i % GRID) + 0.5) / GRID) * innerWidth;
+            const y = ((Math.floor(i / GRID) + 0.5) / GRID) * innerHeight;
+            for (const el of document.elementsFromPoint(x, y)) found.add(el);
+        }
+        return found;
+    };
+    // Last resort, for changes that leave no trace in the page (:checked, :hover) and pictures already loaded.
+    const sweep = () => {
+        if (imagesOn() && !document.hidden) for (const el of onScreen()) checkBg(el);
+    };
+    setInterval(sweep, 250);
+    let sweeping = 0;
+    const soon = () => (sweeping ||= requestAnimationFrame(() => ((sweeping = 0), sweep())));
+    for (const ev of ["input", "change", "click", "keyup", "pointerover"]) document.addEventListener(ev, soon, true);
     const runBg = (again) => {
         const end = performance.now() + BUDGET_MS;
         let n = 0;
         // Too many for one go: what is on screen first.
         if (bgQueue.size > MANY && !again)
-            for (let i = 0; i < GRID * GRID; i++) {
-                const x = (((i % GRID) + 0.5) / GRID) * innerWidth;
-                const y = ((Math.floor(i / GRID) + 0.5) / GRID) * innerHeight;
-                for (const el of document.elementsFromPoint(x, y)) if (bgQueue.delete(el)) checkBg(el);
-            }
+            for (const el of onScreen()) if (bgQueue.delete(el)) checkBg(el);
         for (const el of bgQueue) {
             bgQueue.delete(el);
             if (el.isConnected) checkBg(el);
@@ -494,10 +509,12 @@
     };
     const queueBg = (tree) => imagesOn() && tree.querySelectorAll("*").forEach((el) => bgQueue.add(el));
     // What is inside may depend on this element: at once, then at most every INSIDE_MS.
+    const FEW = 200; // cheap enough to read every time
     const INSIDE_MS = 100;
     const insideAt = new WeakMap(); // element -> time of the next allowed reading
     const queueInside = (el) => {
         if (!imagesOn() || !el.firstElementChild) return;
+        if (el.getElementsByTagName("*").length < FEW) return queueBg(el);
         const now = performance.now();
         const next = insideAt.get(el) || 0;
         if (next > now + INSIDE_MS) return; // one is already planned
@@ -511,11 +528,8 @@
             runBg();
         }, next - now);
     };
-    // A style sheet fetched a picture that was never read: read every style again.
     const rootRefs = new Set();
-    const FONT = /\.(woff2?|ttf|otf|eot)(\?|$)/i;
-    new PerformanceObserver((list) => {
-        if (!list.getEntries().some((e) => e.initiatorType === "css" && !asked.has(e.name) && !FONT.test(e.name))) return;
+    const queueAll = () => {
         queueBg(document);
         for (const ref of rootRefs) {
             const sr = ref.deref();
@@ -523,6 +537,13 @@
             else rootRefs.delete(ref);
         }
         runBg();
+    };
+    // Sent by shadow.js when a script writes a style rule that holds an address.
+    document.addEventListener("hb-rule", queueAll, true);
+    // A style sheet fetched a picture that was never read: read every style again.
+    const FONT = /\.(woff2?|ttf|otf|eot)(\?|$)/i;
+    new PerformanceObserver((list) => {
+        if (list.getEntries().some((e) => e.initiatorType === "css" && !asked.has(e.name) && !FONT.test(e.name))) queueAll();
     }).observe({ type: "resource", buffered: true });
     document.addEventListener("animationstart", ({ target }) => {
         if (!imagesOn() || target.nodeType !== 1) return;
@@ -625,13 +646,13 @@
         node.querySelectorAll("svg image").forEach(watchLinks);
     };
     // Attributes that style sheets often react to.
-    const STATES = ["data-theme", "data-state", "data-active", "aria-expanded", "aria-selected", "aria-hidden", "open", "hidden"];
+    const MEDIA = new Set(["src", "srcset", "sizes", "media", "type", "href", "data", "style", "class", "data-hb"]);
+    const STATES = /^(data-|aria-|id$|open$|hidden$)/;
     const PASSED_DOWN = /--[^:;]*:[^;]*url\(/;
     const WATCH = {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["src", "srcset", "sizes", "media", "type", "href", "data", "style", "class", "data-hb", ...STATES],
     };
     // Namespaced attributes (xlink:href) are invisible to attributeFilter.
     const links = new MutationObserver((list) => list.forEach((m) => m.attributeNamespace && checkImage(m.target)));
@@ -654,14 +675,15 @@
                 continue;
             }
             const name = m.attributeName;
+            if (name.startsWith("data-hb-") || (!MEDIA.has(name) && el instanceof SVGElement)) continue;
             if (name === "class" || name === "style") {
                 restyled = true;
                 if (imagesOn()) bgQueue.add(el);
                 if (name === "class" || PASSED_DOWN.test(el.getAttribute("style"))) queueInside(el);
             }
-            if (STATES.includes(name)) {
+            if (!MEDIA.has(name)) {
                 if (imagesOn()) bgQueue.add(el);
-                queueInside(el);
+                if (STATES.test(name)) queueInside(el);
                 continue;
             }
             if (name === "data-hb") {
