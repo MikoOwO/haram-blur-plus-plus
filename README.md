@@ -39,9 +39,10 @@ The detector was trained on the training split of the same collection, so other 
 
 - DRM-protected video (Netflix and similar) cannot be read, so it is not usable while the extension is on for that site.
 - Pictures drawn in a page's own `<canvas>` are not covered.
-- Backgrounds set in a site's style sheets are covered when an element is added or changes class. A background that changes because of a parent's class can be missed, and on very large pages the check can end just after the first paint.
-- Animations (GIF, WebP) are judged on eight pictures spread over their length.
-- An image from another site is judged on the detector's own copy. If its proportions differ from what the page shows, that copy is discarded; the image is then read from the page, or stays blurred.
+- Backgrounds set in style sheets are read again when an element or one of its parents changes class, when a common state attribute changes (`open`, `aria-expanded`, `data-theme`…) and when a style sheet fetches a new picture. A picture the page has already loaded, brought back by any other means, can be missed.
+- Background boxes under 32 px are treated as icons and are not checked until they grow.
+- Animations (GIF, WebP) are judged on one picture every 0.15 s for the first 48 looks, then further apart. They stay blurred meanwhile: a 6 s animation took 13 s on a computer without a graphics card.
+- An image from another site is judged on the detector's own copy. If its proportions differ from what the page shows, or if the server forbids reuse (`no-store`), that copy is discarded; the image is then read from the page, or stays blurred. A server that sends a different picture of the same proportions without `no-store` can be missed.
 - On a machine without WebGPU, samples are further apart: someone who walks into a continuous shot and leaves again very quickly can be missed.
 - `src/media-cors.json` adds a permissive CORS header to media responses so that videos hosted on another domain can be checked.
 

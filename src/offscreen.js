@@ -127,6 +127,7 @@ const ready = loadDetector().then(async () => {
 // ---------- one inference at a time, videos first ----------
 const videoJobs = [];
 const imageJobs = [];
+const extraJobs = []; // the rest of an animation, once its first picture is judged
 let busy = false;
 const pump = async () => {
     if (busy) return;
@@ -135,7 +136,8 @@ const pump = async () => {
     // Videos first, but never two in a row while an image is waiting.
     let afterVideo = false;
     const next = () => {
-        const list = (afterVideo && imageJobs.length) || !videoJobs.length ? imageJobs : videoJobs;
+        const images = imageJobs.length ? imageJobs : extraJobs;
+        const list = (afterVideo && images.length) || !videoJobs.length ? images : videoJobs;
         afterVideo = list === videoJobs;
         return list.shift();
     };
@@ -159,8 +161,8 @@ const cache = new Map();
 const canvas = new OffscreenCanvas(IMAGE_SIZE, IMAGE_SIZE);
 const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
-const analyseBitmap = async (bmp) => {
-    const r = IMAGE_SIZE / Math.max(bmp.width, bmp.height);
+const analyseBitmap = async (bmp, size = IMAGE_SIZE, nudity = true) => {
+    const r = size / Math.max(bmp.width, bmp.height);
     const w = Math.max(1, Math.round(bmp.width * r));
     const h = Math.max(1, Math.round(bmp.height * r));
     ctx.imageSmoothingQuality = "high";
@@ -168,13 +170,14 @@ const analyseBitmap = async (bmp) => {
     ctx.fillRect(0, 0, w, h);
     ctx.drawImage(bmp, 0, 0, w, h);
     const px = ctx.getImageData(0, 0, w, h).data;
-    const s = await people(pixelsToTensor(px, w, h, IMAGE_SIZE, IMAGE_SIZE), w, h);
-    s.x = nsfw ? await nsfw(bmp).catch((e) => (console.warn("HB nudity check failed", e), 0)) : 0;
+    const s = await people(pixelsToTensor(px, w, h, size, size), w, h);
+    s.x = nudity && nsfw ? await nsfw(bmp).catch((e) => (console.warn("HB nudity check failed", e), 0)) : 0;
     return s;
 };
 
 // Null when the address holds something else than an image and the caller accepts that.
-const load = async ({ src, blob, any }) => {
+const load = async (msg) => {
+    const { src, blob, any } = msg;
     if (blob) return any && !/^image\//.test(blob.type) ? null : blob;
     const stop = new AbortController();
     const res = await fetch(src, { credentials: "include", cache: "force-cache", signal: stop.signal });
@@ -183,6 +186,7 @@ const load = async ({ src, blob, any }) => {
         stop.abort();
         return null;
     }
+    msg.fresh = /no-store/i.test(res.headers.get("cache-control") || "");
     return res.blob();
 };
 
@@ -205,32 +209,38 @@ const drawSvg = async (blob) => {
     }
 };
 
-// Pictures to look at in a file: one, or several spread over an animation.
-const MAX_LOOKS = 8;
-const picturesOf = async (blob) => {
+// Pictures to look at in a file: one, or one every LOOK_MS of an animation.
+// The interval doubles after every LOOKS pictures, so that a very long one still ends.
+const LOOK_MS = 150;
+const LOOKS = 48;
+const NUDITY_EVERY = 5;
+const picturesOf = async function* (blob) {
+    let n = 1;
     if (/^image\/(gif|webp|png|apng|avif)/.test(blob.type) && (await ImageDecoder.isTypeSupported(blob.type))) {
         const dec = new ImageDecoder({ data: await blob.arrayBuffer(), type: blob.type });
         try {
             await dec.tracks.ready;
             await dec.completed; // the number of pictures is only known at the end
-            const n = dec.tracks.selectedTrack?.frameCount || 1;
-            if (n > 1) {
-                const out = [];
-                const looks = Math.min(n, MAX_LOOKS);
-                for (let i = 0; i < looks; i++) {
-                    const { image } = await dec.decode({ frameIndex: Math.floor((i * n) / looks) });
-                    out.push(await createImageBitmap(image));
-                    image.close();
-                }
-                return out;
+            n = dec.tracks.selectedTrack?.frameCount || 1;
+            let looks = 0;
+            let since = Infinity; // ms of animation since the last look
+            for (let i = 0; n > 1 && i < n; i++) {
+                const { image } = await dec.decode({ frameIndex: i });
+                since += (image.duration || 100000) / 1000;
+                const bmp = since >= LOOK_MS * 2 ** Math.floor(looks / LOOKS) ? await createImageBitmap(image) : null;
+                image.close();
+                if (!bmp) continue;
+                since = 0;
+                looks++;
+                yield bmp;
             }
         } catch (e) {
-            console.warn("HB animation not decoded", e);
+            if (n > 1) throw e; // partly seen is not checked
         } finally {
             dec.close();
         }
     }
-    return [await createImageBitmap(blob)];
+    if (n === 1) yield await createImageBitmap(blob);
 };
 
 const analyseImage = async (msg) => {
@@ -240,14 +250,30 @@ const analyseImage = async (msg) => {
     if (/svg/.test(blob.type)) {
         if (!/<(\w+:)?image|foreignObject/i.test(await blob.text())) return { boxes: [], x: 0 };
         pictures = [await drawSvg(blob)];
-    } else pictures = await picturesOf(blob);
-    const { width: w, height: h } = pictures[0];
+    } else pictures = picturesOf(blob);
+    let w, h;
     const all = [];
-    for (const bmp of pictures) {
-        all.push(await enqueue(imageJobs, () => analyseBitmap(bmp)));
+    for await (const bmp of pictures) {
+        w ??= bmp.width;
+        h ??= bmp.height;
+        const i = all.length;
+        // After the first picture, an animation is judged like a video; without a graphics card,
+        // the slower nudity check only sees one picture in NUDITY_EVERY.
+        const nudity = info.backend === "webgpu" || i % NUDITY_EVERY === 0;
+        all.push(
+            await (i
+                ? enqueue(extraJobs, () => analyseBitmap(bmp, info.videoSize, nudity))
+                : enqueue(imageJobs, () => analyseBitmap(bmp)))
+        );
         bmp.close();
     }
-    return { boxes: all.flatMap((f) => f.boxes), x: Math.max(...all.map((f) => f.x)), w: /svg/.test(blob.type) ? 0 : w, h };
+    return {
+        boxes: join(all.flatMap((f) => f.boxes)),
+        x: Math.max(...all.map((f) => f.x)),
+        w: /svg/.test(blob.type) ? 0 : w, // an SVG has no fixed size to compare
+        h,
+        fresh: msg.fresh, // the server asks for this picture never to be reused
+    };
 };
 
 const analysePixels = async ({ px, w, h }) => {

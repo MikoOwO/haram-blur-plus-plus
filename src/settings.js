@@ -73,16 +73,22 @@ HB.drawCovered = (g, src, W, H, boxes, s, pad = 0.1) => {
 
 // Same rules as blur.css, for shadow roots. Kept as text so that they apply at once.
 HB.SHADOW_CSS = `
-:host-context(html:not([data-hb-off]):not([data-hb-noimg])) :is(img, svg image, input[type="image" i], object, embed):not([data-hb="ok"], [data-hb="peek"]),
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) :is(img, svg image, input[type="image" i], object[data], embed[src]):not([data-hb="ok"], [data-hb="peek"]),
 :host-context(html:not([data-hb-off]):not([data-hb-novid])) video:not([data-hb="live"], [data-hb="ok"]),
 canvas.hb-screen[data-hb-dirty] {
     filter: blur(var(--hb-blur, 24px)) grayscale(var(--hb-gray, 1)) !important;
     transition: none !important;
 }
 
-:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [style*="url("]:not(img, video, image, input, object, embed, [data-hb="ok"]) {
+/* An SVG image shown again through <use>: its copy only knows what it inherits. */
+image:not([data-hb="ok"], [data-hb="peek"]) {
+    filter: var(--hb-use, blur(24px) grayscale(1)) !important;
+}
+
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [style*="url("]:not(video, image, input, object, embed, [data-hb="ok"], [data-hb="part"], [data-hb="peek"]) {
     background-image: none !important;
     border-image-source: none !important;
+    list-style-image: none !important;
 }
 
 /* Pictures set by the site's style sheets, found by content.js. */
@@ -91,7 +97,9 @@ canvas.hb-screen[data-hb-dirty] {
 :host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-bg]:not([data-hb-bg="ok"])::after {
     background-image: none !important;
     border-image-source: none !important;
+    list-style-image: none !important;
 }
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-content],
 :host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-bg]:not([data-hb-bg="ok"])::before,
 :host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-bg]:not([data-hb-bg="ok"])::after {
     filter: blur(var(--hb-blur, 24px)) grayscale(var(--hb-gray, 1)) !important;

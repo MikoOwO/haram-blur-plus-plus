@@ -19,6 +19,8 @@
         loaded = true;
         root.style.setProperty("--hb-blur", settings.blur + "px");
         root.style.setProperty("--hb-gray", settings.gray ? "1" : "0");
+        // Reaches the copies made by <use>, where selectors cannot see the page around them.
+        root.style.setProperty("--hb-use", active() && settings.images ? "blur(var(--hb-blur)) grayscale(var(--hb-gray))" : "none");
         flag("data-hb-off", !active());
         flag("data-hb-noimg", !settings.images);
         flag("data-hb-novid", !settings.videos);
@@ -122,6 +124,14 @@
             }
             if (value !== "part") restoreFilter(el, st);
         }
+        // Its own background was hidden until now, so it could not be read.
+        if (isImg(el) && !hidden && imagesOn() && el.getAttribute("style")?.includes("url(")) checkBg(el);
+    };
+    // Gives the element back as the site made it.
+    const release = (el, st) => {
+        if (!el.hasAttribute("data-hb") && !st?.forced) return;
+        if (st) mark(el, "peek");
+        mark(el, null);
     };
     const keepFilter = (el, st) => {
         st.siteFilter ??= [el.style.getPropertyValue("filter"), el.style.getPropertyPriority("filter")];
@@ -134,6 +144,7 @@
     };
     const decide = (el) => {
         const st = state.get(el);
+        if (!imagesOn()) return release(el, st);
         if (!st?.found) return mark(el, null);
         // Never reveal an <img> that is still loading: what will appear may not be what was judged.
         if (isImg(el) && (!el.complete || st.waiting)) return mark(el, null);
@@ -277,6 +288,7 @@
     const merge = (a, b) => ({ boxes: [...a.boxes, ...b.boxes], x: Math.max(a.x || 0, b.x || 0), w: a.w, h: a.h });
     // The server may have sent the detector another picture than the one on the page.
     const sameShape = (el, found) => {
+        if (found.fresh) return false; // made anew at each request
         if (!found.w || !el.naturalWidth) return true;
         const a = found.w / found.h;
         const b = el.naturalWidth / el.naturalHeight;
@@ -302,7 +314,14 @@
             if (el.hasAttribute("style") && !el.matches("image, object, embed, input")) st.found = [];
             return decide(el);
         }
+        const inline = !el.matches("image, object, embed, input");
+        if (inline && !el.getAttribute("style").includes("--") && isSmall(el)) {
+            st.found = [];
+            growing.observe(el);
+            return decide(el);
+        }
         const urls = src.split("\n");
+        if (inline) urls.forEach((u) => asked.add(u));
         if (urls.every((u) => seen.has(u))) {
             st.found = urls.map((u) => seen.get(u));
             return decide(el);
@@ -371,30 +390,73 @@
     };
 
     // ---------- backgrounds and pictures set by style sheets ----------
-    const bg = new WeakMap(); // element -> { src, found }
-    const NO_BOX = new Set("script style link meta head title base br img video canvas source track template noscript param".split(" "));
+    const bg = new WeakMap(); // element -> { src, found, content }
+    const asked = new Set(); // addresses already found by reading styles
+    const NO_BOX = new Set("script style link meta head title base br video canvas source track template noscript param".split(" "));
     const decideBg = (el) => {
         const b = bg.get(el);
         const v = !b.found ? "wait" : b.found.some((f) => HB.regions(f, settings)) ? "no" : "ok";
         if (el.getAttribute("data-hb-bg") !== v) el.setAttribute("data-hb-bg", v);
+        el.toggleAttribute("data-hb-content", b.content && v !== "ok");
     };
+    // A box the size of an icon: not worth a check, until it grows.
+    const isSmall = (el) => {
+        if (el === root || el === document.body) return false; // these paint the whole page
+        const { width, height } = el.getBoundingClientRect();
+        const side = Math.min(width, height);
+        return side > 0 && side < MIN_SIDE;
+    };
+    const growing = new ResizeObserver((list) => {
+        for (const { target: el } of list) {
+            if (isSmall(el)) continue;
+            growing.unobserve(el);
+            if (state.has(el) && !isImg(el)) {
+                state.get(el).src = undefined;
+                checkImage(el);
+            }
+            bg.delete(el);
+            checkBg(el);
+        }
+    });
+    const pictureStyles = (cs) => [cs.backgroundImage, cs.borderImageSource, cs.content].join(" ");
     const checkBg = (el) => {
         if (NO_BOX.has(el.localName) || el instanceof SVGElement) return;
         if (el.hasAttribute("data-hb-bg")) el.removeAttribute("data-hb-bg"); // read the site's own value
-        let css = "";
-        for (const pseudo of [undefined, "::before", "::after"]) {
+        const own = getComputedStyle(el);
+        let css = pictureStyles(own);
+        let beyond = own.listStyleImage !== "none" && own.display.includes("list-item") ? own.listStyleImage : "";
+        let content = own.content.includes("url(");
+        let animated = own.animationName !== "none";
+        for (const pseudo of ["::before", "::after"]) {
             const cs = getComputedStyle(el, pseudo);
-            if (pseudo && cs.content === "none") continue;
-            css += cs.backgroundImage + cs.borderImageSource + (pseudo ? cs.content : "");
+            if (cs.content === "none") continue;
+            beyond += pictureStyles(cs);
+            animated ||= cs.animationName !== "none";
         }
-        if (!css.includes("url(")) return void bg.delete(el);
-        const src = [...new Set(urlsIn(css))].join("\n");
+        // What an animation will show later counts too.
+        if (animated)
+            for (const { effect } of el.getAnimations({ subtree: true }))
+                if (effect?.target === el)
+                    for (const k of effect.getKeyframes()) {
+                        beyond += pictureStyles(k);
+                        content ||= !effect.pseudoElement && !!k.content?.includes("url(");
+                    }
+        if (!(css + beyond).includes("url(")) {
+            el.removeAttribute("data-hb-content");
+            return void bg.delete(el);
+        }
+        if (!beyond.includes("url(") && !content && isSmall(el)) {
+            css = "";
+            growing.observe(el);
+        }
+        const src = [...new Set(urlsIn(css + beyond))].join("\n");
         let b = bg.get(el);
         if (!b) known.add(new WeakRef(el));
         if (b?.src !== src) {
-            b = { src };
+            b = { src, content };
             bg.set(el, b);
             const urls = src.split("\n").filter(Boolean);
+            urls.forEach((u) => asked.add(u));
             if (urls.every((u) => seen.has(u))) b.found = urls.map((u) => seen.get(u));
             else
                 Promise.all(urls.map((u) => judgeFile(u))).then((all) => {
@@ -406,11 +468,20 @@
     };
     // Done before the paint, as long as the page does not add too much at once.
     const BUDGET_MS = 20;
+    const MANY = 1500;
+    const GRID = 8;
     const bgQueue = new Set();
     let bgLater = false;
-    const runBg = () => {
+    const runBg = (again) => {
         const end = performance.now() + BUDGET_MS;
         let n = 0;
+        // Too many for one go: what is on screen first.
+        if (bgQueue.size > MANY && !again)
+            for (let i = 0; i < GRID * GRID; i++) {
+                const x = (((i % GRID) + 0.5) / GRID) * innerWidth;
+                const y = ((Math.floor(i / GRID) + 0.5) / GRID) * innerHeight;
+                for (const el of document.elementsFromPoint(x, y)) if (bgQueue.delete(el)) checkBg(el);
+            }
         for (const el of bgQueue) {
             bgQueue.delete(el);
             if (el.isConnected) checkBg(el);
@@ -418,10 +489,46 @@
         }
         if (bgQueue.size && !bgLater) {
             bgLater = true;
-            setTimeout(() => ((bgLater = false), runBg()));
+            setTimeout(() => ((bgLater = false), runBg(true)));
         }
     };
     const queueBg = (tree) => imagesOn() && tree.querySelectorAll("*").forEach((el) => bgQueue.add(el));
+    // What is inside may depend on this element: at once, then at most every INSIDE_MS.
+    const INSIDE_MS = 100;
+    const insideAt = new WeakMap(); // element -> time of the next allowed reading
+    const queueInside = (el) => {
+        if (!imagesOn() || !el.firstElementChild) return;
+        const now = performance.now();
+        const next = insideAt.get(el) || 0;
+        if (next > now + INSIDE_MS) return; // one is already planned
+        if (next <= now) {
+            insideAt.set(el, now + INSIDE_MS);
+            return queueBg(el);
+        }
+        insideAt.set(el, next + INSIDE_MS);
+        setTimeout(() => {
+            queueBg(el);
+            runBg();
+        }, next - now);
+    };
+    // A style sheet fetched a picture that was never read: read every style again.
+    const rootRefs = new Set();
+    const FONT = /\.(woff2?|ttf|otf|eot)(\?|$)/i;
+    new PerformanceObserver((list) => {
+        if (!list.getEntries().some((e) => e.initiatorType === "css" && !asked.has(e.name) && !FONT.test(e.name))) return;
+        queueBg(document);
+        for (const ref of rootRefs) {
+            const sr = ref.deref();
+            if (sr) queueBg(sr);
+            else rootRefs.delete(ref);
+        }
+        runBg();
+    }).observe({ type: "resource", buffered: true });
+    document.addEventListener("animationstart", ({ target }) => {
+        if (!imagesOn() || target.nodeType !== 1) return;
+        bgQueue.add(target);
+        runBg();
+    }, true);
 
     // "See an image on hover", for images where only the people are covered.
     let peek;
@@ -517,11 +624,14 @@
         });
         node.querySelectorAll("svg image").forEach(watchLinks);
     };
+    // Attributes that style sheets often react to.
+    const STATES = ["data-theme", "data-state", "data-active", "aria-expanded", "aria-selected", "aria-hidden", "open", "hidden"];
+    const PASSED_DOWN = /--[^:;]*:[^;]*url\(/;
     const WATCH = {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["src", "srcset", "sizes", "media", "type", "href", "data", "style", "class", "data-hb"],
+        attributeFilter: ["src", "srcset", "sizes", "media", "type", "href", "data", "style", "class", "data-hb", ...STATES],
     };
     // Namespaced attributes (xlink:href) are invisible to attributeFilter.
     const links = new MutationObserver((list) => list.forEach((m) => m.attributeNamespace && checkImage(m.target)));
@@ -547,6 +657,12 @@
             if (name === "class" || name === "style") {
                 restyled = true;
                 if (imagesOn()) bgQueue.add(el);
+                if (name === "class" || PASSED_DOWN.test(el.getAttribute("style"))) queueInside(el);
+            }
+            if (STATES.includes(name)) {
+                if (imagesOn()) bgQueue.add(el);
+                queueInside(el);
+                continue;
             }
             if (name === "data-hb") {
                 // The page rewrote our mark (framework re-render): restore it.
@@ -575,6 +691,7 @@
         const sr = chrome.dom?.openOrClosedShadowRoot?.(host);
         if (!sr || roots.has(sr)) return;
         roots.add(sr);
+        rootRefs.add(new WeakRef(sr));
         const style = document.createElement("style");
         style.textContent = HB.SHADOW_CSS;
         const keep = () => style.parentNode === sr || sr.prepend(style);
