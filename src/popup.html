@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="fr">
+    <head>
+        <meta charset="utf-8" />
+        <title>Haram Blur ++</title>
+        <style>
+            :root { color-scheme: dark; }
+            body { width: 340px; margin: 0; padding: 18px; background: #12161c; color: #e8ecf1; font: 14px/1.45 system-ui, sans-serif; }
+            h1 { font-size: 17px; margin: 0; }
+            header, label.row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+            section { border-top: 1px solid #262d37; margin-top: 14px; padding-top: 12px; }
+            label.row { padding: 5px 0; cursor: pointer; }
+            input[type="checkbox"] { width: 18px; height: 18px; accent-color: #4fb286; margin: 0; }
+            input[type="range"] { width: 100%; accent-color: #4fb286; margin: 8px 0 4px; }
+            .muted { color: #97a3b2; font-size: 12.5px; }
+            b { font-weight: 600; }
+            main.off { opacity: 0.4; }
+        </style>
+    </head>
+    <body>
+        <header>
+            <h1>Haram Blur ++</h1>
+            <input type="checkbox" id="on" aria-label="Activer l'extension" />
+        </header>
+        <div class="muted" id="status">Connexion au détecteur…</div>
+        <main id="main">
+            <section id="siteBox" hidden>
+                <label class="row"><span>Actif sur <b id="host"></b></span><input type="checkbox" id="site" /></label>
+            </section>
+            <section>
+                <label for="level">Sensibilité : <b id="levelName"></b></label>
+                <input type="range" id="level" min="0" max="5" step="1" />
+                <div class="muted" id="levelInfo"></div>
+            </section>
+            <section>
+                <label class="row">Flouter les images<input type="checkbox" id="images" /></label>
+                <label class="row">Flouter les vidéos<input type="checkbox" id="videos" /></label>
+                <label class="row">Flouter aussi les hommes<input type="checkbox" id="men" /></label>
+                <label class="row">Flouter la nudité (images)<input type="checkbox" id="nsfw" /></label>
+                <label class="row">Voir une image au survol<input type="checkbox" id="hover" /></label>
+                <label class="row">Flou en noir et blanc<input type="checkbox" id="gray" /></label>
+            </section>
+            <section>
+                <label for="delay">Différé vidéo : <b id="delayText"></b></label>
+                <input type="range" id="delay" min="200" max="1500" step="50" />
+                <label for="blur">Force du flou : <b id="blurText"></b></label>
+                <input type="range" id="blur" min="10" max="80" step="2" />
+            </section>
+        </main>
+        <script src="settings.js"></script>
+        <script src="popup.js"></script>
+    </body>
+</html>

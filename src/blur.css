@@ -1,0 +1,48 @@
+/* Loaded before the page's first paint. Everything is hidden by default;
+   content.js only ever removes the blur (data-hb="ok"). If anything fails, media stays blurred. */
+html:not([data-hb-off]):not([data-hb-noimg]) :is(img, svg image):not([data-hb="ok"]),
+html:not([data-hb-off]):not([data-hb-novid]) video:not([data-hb="live"], [data-hb="ok"]),
+canvas.hb-screen[data-hb-dirty] {
+    filter: blur(var(--hb-blur, 24px)) grayscale(var(--hb-gray, 1)) !important;
+    transition: none !important;
+}
+
+html:not([data-hb-off]):not([data-hb-noimg])
+    [style*="url("]:not(img, video, image, [data-hb="ok"]) {
+    background-image: none !important;
+}
+
+html[data-hb-hover] :is(img, image)[data-hb="no"]:hover {
+    filter: none !important;
+    transition: filter 0.3s ease 0.8s !important;
+}
+
+/* The real picture is pushed outside its own box: it is never visible, while native controls and
+   clicks keep working. The checked, delayed picture is drawn on canvas.hb-screen underneath. */
+html:not([data-hb-off]):not([data-hb-novid]) video[data-hb="live"] {
+    object-fit: none !important;
+    object-position: -100000px 0 !important;
+    background: transparent !important;
+}
+html:not([data-hb-off]):not([data-hb-novid]) video[data-hb="live"]::backdrop {
+    background: transparent !important;
+}
+canvas.hb-screen {
+    pointer-events: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+}
+canvas.hb-full {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    max-width: none !important;
+    max-height: none !important;
+    background: #000 !important;
+    object-fit: contain !important;
+}
+canvas.hb-full:not([data-hb-show]) {
+    visibility: hidden !important;
+}

@@ -1,0 +1,12 @@
+[
+    {
+        "id": 1,
+        "action": {
+            "type": "modifyHeaders",
+            "responseHeaders": [
+                { "header": "Access-Control-Allow-Origin", "operation": "set", "value": "*" }
+            ]
+        },
+        "condition": { "resourceTypes": ["media"], "urlFilter": "|http" }
+    }
+]

@@ -1,0 +1,32 @@
+{
+    "manifest_version": 3,
+    "name": "Haram Blur ++",
+    "description": "Blurs every image and video before it is shown, and only reveals what the on-device detector has cleared.",
+    "version": "1.0.0",
+    "minimum_chrome_version": "148",
+    "message_serialization": "structured_clone",
+    "permissions": ["storage", "offscreen", "declarativeNetRequest"],
+    "host_permissions": ["<all_urls>"],
+    "action": { "default_title": "Haram Blur ++", "default_popup": "src/popup.html" },
+    "background": { "service_worker": "src/background.js" },
+    "icons": { "48": "icons/48.png", "128": "icons/128.png" },
+    "content_security_policy": {
+        "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+    },
+    "cross_origin_embedder_policy": { "value": "require-corp" },
+    "cross_origin_opener_policy": { "value": "same-origin" },
+    "content_scripts": [
+        {
+            "matches": ["https://*/*", "http://*/*"],
+            "css": ["src/blur.css"],
+            "js": ["src/settings.js", "src/video.js", "src/content.js"],
+            "run_at": "document_start",
+            "all_frames": true,
+            "match_about_blank": true
+        }
+    ],
+    "web_accessible_resources": [{ "resources": ["src/blur.css"], "matches": ["<all_urls>"] }],
+    "declarative_net_request": {
+        "rule_resources": [{ "id": "media_cors", "enabled": true, "path": "src/media-cors.json" }]
+    }
+}
