@@ -29,7 +29,14 @@
 
             this.ac = new AbortController();
             const on = (el, ev, fn, o) => el.addEventListener(ev, fn, { signal: this.ac.signal, ...o });
-            for (const ev of ["seeking", "emptied"]) on(video, ev, () => this.flush());
+            on(video, "emptied", () => this.flush());
+            on(video, "seeking", () => {
+                // Back to the start from the very end (loop): the last half second still has to be shown.
+                const looped = video.currentTime < 0.5 && this.mediaTime > video.duration - 1;
+                if (!looped) this.flush();
+            });
+            // When paused, no other frame will come: make sure the one now on screen is captured.
+            on(video, "seeked", () => this.grab(performance.now()));
             for (const ev of ["volumechange", "playing"]) on(video, ev, () => this.hookAudio());
             for (const ev of ["pointerdown", "keydown"])
                 on(window, ev, () => setTimeout(() => this.hookAudio()), { capture: true });
@@ -58,6 +65,7 @@
         capture(now, meta) {
             if (!this.alive) return;
             this.rvfc = this.v.requestVideoFrameCallback(this.capture);
+            this.mediaTime = meta.mediaTime;
             this.grab(meta.expectedDisplayTime || now);
         }
 
@@ -102,6 +110,7 @@
         // Numbers the shots, so that one too short to be sampled is noticed and stays blurred.
         shotOf(bmp) {
             this.thumb ??= new OffscreenCanvas(16, 9).getContext("2d", { willReadFrequently: true });
+            this.thumb.imageSmoothingQuality = "medium"; // real averages: otherwise any movement looks like a cut
             this.thumb.drawImage(bmp, 0, 0, 16, 9);
             const px = this.thumb.getImageData(0, 0, 16, 9).data;
             let diff = 0;
@@ -244,11 +253,16 @@
                 borderRadius: cs.borderRadius,
                 zIndex: cs.zIndex,
             });
+            // Above the canvas, so that native controls stay visible.
+            if (cs.position === "static") {
+                this.position = [v.style.getPropertyValue("position"), v.style.getPropertyPriority("position")];
+                v.style.setProperty("position", "relative", "important");
+            }
+            v.before(screen);
             this.place();
-            v.before(screen); // painted just under the emptied video
             v.disablePictureInPicture = true;
             v.setAttribute("data-hb", "live");
-            if (FULLSCREEN && v.controls) this.prepareFullscreen();
+            if (FULLSCREEN) this.prepareFullscreen();
             this.hookAudio();
         }
 
@@ -264,6 +278,14 @@
             s.setProperty("width", v.offsetWidth + "px", "important");
             s.setProperty("height", v.offsetHeight + "px", "important");
             s.transform = v.style.transform;
+            // Some parents (table cells...) are not the canvas's reference: correct what is left.
+            const a = v.getBoundingClientRect();
+            const b = screen.getBoundingClientRect();
+            const zoom = a.width / v.offsetWidth || 1;
+            if (Math.abs(a.left - b.left) > 1 || Math.abs(a.top - b.top) > 1) {
+                s.setProperty("left", v.offsetLeft + (a.left - b.left) / zoom + "px", "important");
+                s.setProperty("top", v.offsetTop + (a.top - b.top) / zoom + "px", "important");
+            }
         }
 
         // Native fullscreen shows only the <video>; a canvas already in the top layer sits right under it.
@@ -278,7 +300,7 @@
             this.full.showPopover();
         }
         onFullscreen() {
-            this.isFull = !!this.full && document.fullscreenElement === this.v;
+            this.isFull = !!this.full && this.v.matches(":fullscreen");
             this.full?.toggleAttribute("data-hb-show", this.isFull);
             this.painted = null; // redraw on the canvas now in use
             this.full?.setAttribute("data-hb-dirty", "");
@@ -325,6 +347,7 @@
             this.screen.remove();
             this.full?.remove();
             if (this.audio) this.audio.node.delayTime.value = 0;
+            if (this.position) this.v.style.setProperty("position", ...this.position);
             this.v.disablePictureInPicture = false;
             this.v.removeAttribute("data-hb");
         }

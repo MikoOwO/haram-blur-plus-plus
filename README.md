@@ -38,8 +38,10 @@ The detector was trained on the training split of the same collection, so other 
 ## Known limits
 
 - DRM-protected video (Netflix and similar) cannot be read, so it is not usable while the extension is on for that site.
-- Backgrounds set in a site's style sheets, and pictures drawn in a page's own `<canvas>`, are not covered.
-- Animated GIFs are judged on their first frame.
+- Pictures drawn in a page's own `<canvas>` are not covered.
+- Backgrounds set in a site's style sheets are covered when an element is added or changes class. A background that changes because of a parent's class can be missed, and on very large pages the check can end just after the first paint.
+- Animations (GIF, WebP) are judged on eight pictures spread over their length.
+- An image from another site is judged on the detector's own copy. If its proportions differ from what the page shows, that copy is discarded; the image is then read from the page, or stays blurred.
 - On a machine without WebGPU, samples are further apart: someone who walks into a continuous shot and leaves again very quickly can be missed.
 - `src/media-cors.json` adds a permissive CORS header to media responses so that videos hosted on another domain can be checked.
 

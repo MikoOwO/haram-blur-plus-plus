@@ -26,12 +26,16 @@
         for (const ref of known) {
             const el = ref.deref();
             if (!el) known.delete(ref);
-            else decide(el);
+            else {
+                decide(el);
+                if (bg.has(el)) decideBg(el);
+            }
         }
         if (videosOn()) document.querySelectorAll("video").forEach(watchVideo);
         else for (const e of engines.values()) e.stop();
         engines.forEach((e) => e.setAudioDelay());
         scan(document);
+        runBg();
     };
     const imagesOn = () => loaded && active() && settings.images;
     const videosOn = () => loaded && active() && settings.videos;
@@ -49,36 +53,94 @@
     };
 
     // ---------- images, SVG images, inline backgrounds ----------
-    const state = new WeakMap(); // element -> { src, found, blob, filter, key }
-    const seen = new Map(); // address -> found: an image that comes back is decided at once
+    // state: element -> { src, found, busy, dims, filter, key }
+    //   src: address being judged; found: list of results, one per address; dims: real size of the judged file
+    const state = new WeakMap();
+    const seen = new Map(); // address -> result: an image that comes back is decided at once
     const SEEN_MAX = 2000;
     const dropped = new FinalizationRegistry((filter) => filter.deref()?.remove());
     const known = new Set();
     const MIN_SIDE = 32; // icons and tracking pixels
-
-    const sourceOf = (el) => {
-        if (el instanceof HTMLImageElement) return el.currentSrc || el.src;
-        if (el instanceof SVGImageElement) return el.href.baseVal && new URL(el.href.baseVal, document.baseURI).href;
-        const m = [...(el.style?.backgroundImage || "").matchAll(/url\("((?:[^"\\]|\\.)*)"\)/g)];
-        return m.map((x) => new URL(x[1], document.baseURI).href).join("\n");
-    };
-    const mark = (el, value) => {
-        if (value !== "part" && el.style?.filter.includes("#hb-")) {
-            el.style.removeProperty("filter");
-            state.get(el)?.filter?.remove();
-            resized.unobserve(el);
+    const isImg = (el) => el instanceof HTMLImageElement;
+    const absolute = (u) => {
+        try {
+            return new URL(u, document.baseURI).href;
+        } catch {
+            return "";
         }
-        if (el.getAttribute("data-hb") === value) return;
-        if (value) el.setAttribute("data-hb", value);
-        else el.removeAttribute("data-hb");
+    };
+    const urlsIn = (css) =>
+        [...(css || "").matchAll(/url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)"']*))\s*\)/g)]
+            .map((m) => (m[1] ?? m[2] ?? m[3]).replace(/\\(.)/g, "$1").trim())
+            .filter((u) => u && !u.startsWith("#"))
+            .map(absolute);
+
+    const hasChoices = (el) => el.hasAttribute("srcset") || el.parentNode instanceof HTMLPictureElement;
+    const sourceOf = (el) => {
+        // currentSrc keeps the previous address until the new image has loaded: use src when it is the only one.
+        if (isImg(el)) return hasChoices(el) ? el.currentSrc : el.src;
+        if (el instanceof SVGImageElement) return el.href.baseVal && absolute(el.href.baseVal);
+        if (el instanceof HTMLObjectElement) return el.data;
+        if (el instanceof HTMLEmbedElement || el instanceof HTMLInputElement) return el.src;
+        // Every address in the attribute, custom properties included.
+        return [...new Set(urlsIn(el.getAttribute("style")))].join("\n");
+    };
+    const OWN = "#hb-";
+    const mark = (el, value) => {
+        const st = state.get(el);
+        const inline = el.style?.filter || "";
+        if (value !== "part" && inline.includes(OWN)) {
+            restoreFilter(el, st);
+            st?.filter?.remove();
+            resized.unobserve(el);
+            parts.delete(el);
+        }
+        if (el.getAttribute("data-hb") !== value) {
+            if (value) el.setAttribute("data-hb", value);
+            else el.removeAttribute("data-hb");
+        }
+        // A site rule stronger than our sheet: put the blur on the element itself.
+        const hidden = !value || value === "no";
+        if (hidden && st && !st.forced && el.matches?.("img, image, input") && imagesOn()) {
+            if (!getComputedStyle(el).filter.includes("blur(")) {
+                keepFilter(el, st);
+                st.forced = true;
+                el.style.setProperty("filter", "blur(var(--hb-blur, 24px)) grayscale(var(--hb-gray, 1))", "important");
+                // Still overruled (a component styling what it is given): paint nothing at all.
+                if (!getComputedStyle(el).filter.includes("blur(")) {
+                    el.style.setProperty("object-position", "-100000px 0", "important");
+                    el.style.setProperty("object-fit", "none", "important");
+                    st.emptied = true;
+                }
+            }
+        } else if (!hidden && st?.forced) {
+            st.forced = false;
+            if (st.emptied) {
+                el.style.removeProperty("object-position");
+                el.style.removeProperty("object-fit");
+                st.emptied = false;
+            }
+            if (value !== "part") restoreFilter(el, st);
+        }
+    };
+    const keepFilter = (el, st) => {
+        st.siteFilter ??= [el.style.getPropertyValue("filter"), el.style.getPropertyPriority("filter")];
+    };
+    const restoreFilter = (el, st) => {
+        const [v, p] = st?.siteFilter || ["", ""];
+        if (st) st.siteFilter = undefined;
+        if (v && !v.includes(OWN)) el.style.setProperty("filter", v, p);
+        else el.style.removeProperty("filter");
     };
     const decide = (el) => {
         const st = state.get(el);
         if (!st?.found) return mark(el, null);
+        // Never reveal an <img> that is still loading: what will appear may not be what was judged.
+        if (isImg(el) && (!el.complete || st.waiting)) return mark(el, null);
         if (st.peek) return mark(el, "peek");
         const hide = st.found.map((f) => HB.regions(f, settings));
         if (hide.every((r) => !r)) return mark(el, "ok");
-        if (hide.length === 1 && Array.isArray(hide[0]) && el instanceof HTMLImageElement)
+        if (hide.length === 1 && Array.isArray(hide[0]) && isImg(el))
             return cover(el, st, hide[0]);
         mark(el, "no");
     };
@@ -128,6 +190,7 @@
     let filterId = 0;
     const resized = new ResizeObserver((list) => list.forEach(({ target }) => decide(target)));
     const PAD = 0.1;
+    const parts = new Set(); // images whose people are covered: re-measured when the page changes a class
     const cover = (el, st, boxes) => {
         const p = el.complete && pictureBox(el);
         resized.observe(el);
@@ -140,7 +203,7 @@
         if (st.key !== key) {
             st.key = key;
             const px = Math.max(settings.blur, 0.05 * Math.max(p.W, p.H));
-            const parts = boxes.map(([x0, y0, x1, y1]) => {
+            const areas = boxes.map(([x0, y0, x1, y1]) => {
                 const mx = (x1 - x0) * PAD;
                 const my = (y1 - y0) * PAD;
                 const cut = (v) => Math.min(1, Math.max(0, v));
@@ -159,72 +222,206 @@
                 svg("feColorMatrix", { in: "b", type: "saturate", values: settings.gray ? 0 : 1, result: "s" }),
                 // Blurring fades out near the edges; made opaque, or the original would show through.
                 svg("feComponentTransfer", { in: "s", result: "g" }, svg("feFuncA", { type: "linear", slope: 0, intercept: 1 })),
-                ...parts
+                ...areas
                     .filter((r) => r.width > 0 && r.height > 0)
                     .map((r, i) => svg("feOffset", { in: "g", dx: 0, dy: 0, ...r, result: "r" + i })),
                 svg("feMerge", {},
                     svg("feMergeNode", { in: "SourceGraphic" }),
-                    ...parts.filter((r) => r.width > 0 && r.height > 0).map((_, i) => svg("feMergeNode", { in: "r" + i }))
+                    ...areas.filter((r) => r.width > 0 && r.height > 0).map((_, i) => svg("feMergeNode", { in: "r" + i }))
                 )
             );
         }
         const shelf = shelfFor(el);
         if (st.filter.parentNode !== shelf) shelf.append(st.filter);
+        if (!el.style.filter.includes(st.filter.id)) keepFilter(el, st);
+        parts.add(el);
         if (!el.style.filter.includes(st.filter.id))
             el.style.setProperty("filter", `url("#${st.filter.id}")`, "important");
         mark(el, "part");
     };
-    const analyse = async (src, el, st) => {
-        if (seen.has(src)) return { found: seen.get(src) };
-        if (src.startsWith("blob:")) {
-            st.blob = await (await fetch(src)).blob();
-            return send({ t: "hb-image", blob: st.blob });
-        }
-        const res = await send({ t: "hb-image", src });
-        if (res.found) {
-            seen.set(src, res.found);
-            if (seen.size > SEEN_MAX) seen.delete(seen.keys().next().value);
-        }
-        if (res.found || !(el instanceof HTMLImageElement)) return res;
-        // The server refused the detector's own request: read the pixels already on the page.
-        await el.decode();
-        const c = new OffscreenCanvas(el.naturalWidth, el.naturalHeight);
-        c.getContext("2d").drawImage(el, 0, 0);
-        st.blob = await c.convertToBlob({ type: "image/webp" });
-        return send({ t: "hb-image", blob: st.blob });
+    // ---- getting a verdict ----
+    const remember = (src, found) => {
+        seen.set(src, found);
+        if (seen.size > SEEN_MAX) seen.delete(seen.keys().next().value);
+        return found;
     };
-    const tiny = (el) =>
-        el instanceof HTMLImageElement &&
-        el.complete &&
-        el.naturalWidth > 0 &&
-        Math.min(el.naturalWidth, el.naturalHeight) < MIN_SIDE;
+    const local = (src) => /^(blob|data):/.test(src) || (location.origin !== "null" && src.startsWith(location.origin + "/"));
+    const result = (res) => {
+        if (!res?.found) throw new Error(res?.error || "no result");
+        return res.found;
+    };
+    // From the address. Same-site files are read here, from the page's own cache, to avoid a second download.
+    const judgeFile = async (src, any) => {
+        if (seen.has(src)) return seen.get(src);
+        if (local(src)) {
+            const blob = await fetch(src, { cache: "force-cache" }).then((r) => (r.ok ? r.blob() : null)).catch(() => null);
+            if (blob) return remember(src, result(await send({ t: "hb-image", blob, any })));
+        }
+        return remember(src, result(await send({ t: "hb-image", src, any })));
+    };
+    // From the pixels on the page. Throws when the browser does not allow reading them.
+    const LOOK = 640;
+    const judgePixels = async (el) => {
+        const k = Math.min(1, LOOK / Math.max(el.naturalWidth, el.naturalHeight));
+        const w = Math.max(1, Math.round(el.naturalWidth * k));
+        const h = Math.max(1, Math.round(el.naturalHeight * k));
+        const bmp = await createImageBitmap(el, { resizeWidth: w, resizeHeight: h, resizeQuality: "medium" });
+        const g = new OffscreenCanvas(w, h).getContext("2d");
+        g.fillStyle = "rgb(114,114,114)";
+        g.fillRect(0, 0, w, h);
+        g.drawImage(bmp, 0, 0);
+        bmp.close();
+        return result(await send({ t: "hb-pixels", px: g.getImageData(0, 0, w, h).data, w, h }));
+    };
+    const MOVING = /^data:image\/(gif|webp|apng|png|avif)|\.(gif|webp|apng|avif)(\?|$)/i;
+    const merge = (a, b) => ({ boxes: [...a.boxes, ...b.boxes], x: Math.max(a.x || 0, b.x || 0), w: a.w, h: a.h });
+    // The server may have sent the detector another picture than the one on the page.
+    const sameShape = (el, found) => {
+        if (!found.w || !el.naturalWidth) return true;
+        const a = found.w / found.h;
+        const b = el.naturalWidth / el.naturalHeight;
+        return Math.abs(a - b) <= 0.03 * Math.max(a, b);
+    };
+    const tiny = (el) => Math.min(el.naturalWidth, el.naturalHeight) < MIN_SIDE;
 
     const checkImage = (el) => {
         if (!imagesOn()) return;
         const src = sourceOf(el);
         let st = state.get(el);
-        if (st?.src === src) return decide(el);
         if (!st) known.add(new WeakRef(el));
-        st?.filter?.remove();
-        st = { src };
-        state.set(el, st);
-        if (!src || tiny(el)) {
-            // Nothing to see yet. An <img> without a source stays covered for when it gets one.
-            if (src || !(el instanceof HTMLImageElement)) st.found = [];
+        if (st?.src !== src) {
+            st?.filter?.remove();
+            st = { src, forced: st?.forced, siteFilter: st?.siteFilter, emptied: st?.emptied };
+            state.set(el, st);
+            decide(el); // covered again before the next paint
+        }
+        if (isImg(el)) return checkImg(el, st);
+        if (st.found || st.busy) return decide(el);
+        if (!src) {
+            // An empty <object> or <image> stays covered; a style without any address has nothing to hide.
+            if (el.hasAttribute("style") && !el.matches("image, object, embed, input")) st.found = [];
             return decide(el);
         }
         const urls = src.split("\n");
-        if (urls.every((u) => seen.has(u))) st.found = urls.map((u) => seen.get(u));
-        decide(el);
-        if (st.found) return;
-        Promise.all(urls.map((u) => analyse(u, el, st)))
-            .then((all) => {
-                if (state.get(el) !== st) return; // the source changed meanwhile
-                if (all.every((r) => r.found)) st.found = all.map((r) => r.found);
-                decide(el);
-            })
-            .catch(() => {}); // stays blurred
+        if (urls.every((u) => seen.has(u))) {
+            st.found = urls.map((u) => seen.get(u));
+            return decide(el);
+        }
+        st.busy = true;
+        const any = el.matches("object, embed"); // may hold something else than an image
+        Promise.all(urls.map((u) => judgeFile(u, any)))
+            .then((all) => (st.found = all), () => {}) // on failure: stays hidden
+            .then(() => state.get(el) === st && decide(el));
     };
+
+    const checkImg = (el, st) => {
+        const { src } = st;
+        if (!src) return mark(el, null); // covered, for when it gets a source
+        const loaded = el.complete && !st.waiting;
+        if (loaded && (!el.naturalWidth || tiny(el))) {
+            st.found = []; // broken, or an icon
+            return decide(el);
+        }
+        if (!st.found && seen.has(src)) st.found = [seen.get(src)];
+        if (st.found && loaded && st.found[0] && !st.matched) {
+            if (sameShape(el, st.found[0])) st.matched = true;
+            else st.found = undefined;
+            if (!st.found) st.mismatch = true;
+        }
+        if (st.found) return decide(el);
+        decide(el);
+        const done = (found) => {
+            if (state.get(el) !== st) return; // the source changed meanwhile
+            st.found = [found];
+            checkImg(el, st);
+        };
+        const pixels = async () => {
+            let found = await judgePixels(el);
+            if (MOVING.test(src)) found = merge(found, await judgeFile(src));
+            st.matched = true;
+            return st.mismatch ? found : remember(src, found);
+        };
+        if (!st.mismatch && !local(src)) {
+            // Another site: ask at once, while the page is still loading its own copy.
+            if (!st.busy) {
+                st.busy = true;
+                judgeFile(src).then(done, () => {
+                    st.mismatch = true; // refused: the pixels on the page are the last resort
+                    if (state.get(el) === st) checkImg(el, st);
+                });
+            }
+        } else if (loaded && !st.reading) {
+            st.reading = true;
+            pixels()
+                .catch(() => (st.mismatch ? Promise.reject() : judgeFile(src)))
+                .then(done, () => {}); // unreadable: stays blurred
+        }
+    };
+    // The page changed what an <img> with several candidates may show: cover it until that is settled.
+    const reconsider = (el) => {
+        if (!imagesOn()) return;
+        const st = state.get(el);
+        if (!st || !hasChoices(el)) return checkImage(el);
+        st.waiting = true;
+        decide(el);
+        setTimeout(() => {
+            st.waiting = false;
+            if (el.complete) checkImage(el); // otherwise the "load" event will do it
+        });
+    };
+
+    // ---------- backgrounds and pictures set by style sheets ----------
+    const bg = new WeakMap(); // element -> { src, found }
+    const NO_BOX = new Set("script style link meta head title base br img video canvas source track template noscript param".split(" "));
+    const decideBg = (el) => {
+        const b = bg.get(el);
+        const v = !b.found ? "wait" : b.found.some((f) => HB.regions(f, settings)) ? "no" : "ok";
+        if (el.getAttribute("data-hb-bg") !== v) el.setAttribute("data-hb-bg", v);
+    };
+    const checkBg = (el) => {
+        if (NO_BOX.has(el.localName) || el instanceof SVGElement) return;
+        if (el.hasAttribute("data-hb-bg")) el.removeAttribute("data-hb-bg"); // read the site's own value
+        let css = "";
+        for (const pseudo of [undefined, "::before", "::after"]) {
+            const cs = getComputedStyle(el, pseudo);
+            if (pseudo && cs.content === "none") continue;
+            css += cs.backgroundImage + cs.borderImageSource + (pseudo ? cs.content : "");
+        }
+        if (!css.includes("url(")) return void bg.delete(el);
+        const src = [...new Set(urlsIn(css))].join("\n");
+        let b = bg.get(el);
+        if (!b) known.add(new WeakRef(el));
+        if (b?.src !== src) {
+            b = { src };
+            bg.set(el, b);
+            const urls = src.split("\n").filter(Boolean);
+            if (urls.every((u) => seen.has(u))) b.found = urls.map((u) => seen.get(u));
+            else
+                Promise.all(urls.map((u) => judgeFile(u))).then((all) => {
+                    b.found = all;
+                    if (bg.get(el) === b) decideBg(el);
+                }, () => {});
+        }
+        decideBg(el);
+    };
+    // Done before the paint, as long as the page does not add too much at once.
+    const BUDGET_MS = 20;
+    const bgQueue = new Set();
+    let bgLater = false;
+    const runBg = () => {
+        const end = performance.now() + BUDGET_MS;
+        let n = 0;
+        for (const el of bgQueue) {
+            bgQueue.delete(el);
+            if (el.isConnected) checkBg(el);
+            if (++n % 50 === 0 && performance.now() > end) break;
+        }
+        if (bgQueue.size && !bgLater) {
+            bgLater = true;
+            setTimeout(() => ((bgLater = false), runBg()));
+        }
+    };
+    const queueBg = (tree) => imagesOn() && tree.querySelectorAll("*").forEach((el) => bgQueue.add(el));
 
     // "See an image on hover", for images where only the people are covered.
     let peek;
@@ -266,10 +463,22 @@
             if (reloaded.has(v)) return; // stays blurred
             reloaded.add(v);
             const { currentTime, paused } = v;
+            const before = v.getAttribute("crossorigin");
+            const restart = () => {
+                v.load();
+                v.currentTime = currentTime;
+                if (!paused) v.play().catch(() => {});
+            };
+            const undo = () => {
+                // The server needs its cookies: play it as the site meant to, but blurred.
+                if (before === null) v.removeAttribute("crossorigin");
+                else v.setAttribute("crossorigin", before);
+                restart();
+            };
+            v.addEventListener("error", undo, { once: true });
+            v.addEventListener("loadeddata", () => v.removeEventListener("error", undo), { once: true });
             v.crossOrigin = "anonymous";
-            v.load();
-            v.currentTime = currentTime;
-            if (!paused) v.play().catch(() => {});
+            restart();
         },
     };
     const startVideo = (v) => {
@@ -288,7 +497,7 @@
     };
 
     // ---------- finding media ----------
-    const SELECTOR = 'img, svg image, video, [style*="url("]';
+    const SELECTOR = 'img, svg image, video, input[type="image" i], object, embed, [style*="url("]';
     const visit = (el) => {
         if (el instanceof HTMLVideoElement) {
             if (videosOn()) watchVideo(el);
@@ -299,65 +508,105 @@
         if (node.nodeType === 1) {
             if (node.matches(SELECTOR)) visit(node);
             enterShadow(node);
+            if (imagesOn()) bgQueue.add(node);
         }
         node.querySelectorAll(SELECTOR).forEach(visit);
-        node.querySelectorAll("*").forEach(enterShadow);
+        node.querySelectorAll("*").forEach((el) => {
+            enterShadow(el);
+            if (imagesOn()) bgQueue.add(el);
+        });
+        node.querySelectorAll("svg image").forEach(watchLinks);
     };
     const WATCH = {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["src", "srcset", "href", "xlink:href", "style", "data-hb"],
+        attributeFilter: ["src", "srcset", "sizes", "media", "type", "href", "data", "style", "class", "data-hb"],
+    };
+    // Namespaced attributes (xlink:href) are invisible to attributeFilter.
+    const links = new MutationObserver((list) => list.forEach((m) => m.attributeNamespace && checkImage(m.target)));
+    const linked = new WeakSet();
+    const watchLinks = (el) => {
+        if (linked.has(el)) return;
+        linked.add(el);
+        links.observe(el, { attributes: true });
     };
     const onMutations = (list) => {
+        let restyled = false;
         for (const m of list) {
+            const el = m.target;
             if (m.type === "childList") {
-                m.addedNodes.forEach(scan);
+                m.addedNodes.forEach((n) => {
+                    scan(n);
+                    if (n.localName === "style") queueBg(el.getRootNode());
+                    if (n.localName === "source" && el instanceof HTMLPictureElement) el.querySelectorAll("img").forEach(reconsider);
+                });
                 continue;
             }
-            const el = m.target;
-            if (m.attributeName === "data-hb") {
+            const name = m.attributeName;
+            if (name === "class" || name === "style") {
+                restyled = true;
+                if (imagesOn()) bgQueue.add(el);
+            }
+            if (name === "data-hb") {
                 // The page rewrote our mark (framework re-render): restore it.
                 if (state.has(el)) decide(el);
             } else if (el instanceof HTMLVideoElement) {
                 if (videosOn()) watchVideo(el);
-            } else if (el.matches(SELECTOR) || state.has(el)) {
-                if (m.attributeName === "style" && el instanceof HTMLImageElement) {
-                    if (el.getAttribute("data-hb") === "part") decide(el); // our filter may have been wiped
-                    continue;
+            } else if (el instanceof HTMLSourceElement) {
+                if (el.parentNode instanceof HTMLPictureElement) el.parentNode.querySelectorAll("img").forEach(reconsider);
+            } else if (isImg(el)) {
+                if (name === "src" || name === "srcset" || name === "sizes") reconsider(el);
+                else if (name === "style" && state.get(el)?.forced && !el.style.filter.includes("blur(")) {
+                    state.get(el).forced = false; // the page wiped our filter
+                    decide(el);
                 }
-                checkImage(el);
-            }
+            } else if (name !== "class" && (el.matches(SELECTOR) || state.has(el))) checkImage(el);
         }
+        if (restyled) parts.forEach((el) => (el.isConnected ? decide(el) : parts.delete(el)));
+        runBg();
     };
 
-    // Page styles do not reach shadow roots, so each one gets its own copy of the sheet.
+    // Page styles do not reach shadow roots, so each one gets its own copy of the rules.
+    const HOSTS = new Set("article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span".split(" "));
     const roots = new WeakSet();
-    const sheet = fetch(chrome.runtime.getURL("src/blur.css")).then((r) => r.text(), () => "");
     const enterShadow = (host) => {
-        if (!host.localName?.includes("-")) return;
+        if (!host.localName?.includes("-") && !HOSTS.has(host.localName)) return;
         const sr = chrome.dom?.openOrClosedShadowRoot?.(host);
         if (!sr || roots.has(sr)) return;
         roots.add(sr);
         const style = document.createElement("style");
-        const inShadow = (css) => css.replace(/html((?::not\(\[[^\]]*\]\)|\[[^\]]*\])+)/g, ":host-context(html$1)");
-        sheet.then((css) => (style.textContent = inShadow(css)));
-        sr.prepend(style);
-        new MutationObserver(onMutations).observe(sr, WATCH);
+        style.textContent = HB.SHADOW_CSS;
+        const keep = () => style.parentNode === sr || sr.prepend(style);
+        keep();
+        new MutationObserver((list) => {
+            keep(); // the component may have rewritten its whole content
+            onMutations(list);
+        }).observe(sr, WATCH);
         sr.addEventListener("load", onLoad, true);
+        sr.addEventListener("error", onLoad, true);
+        sr.addEventListener("hb-shadow", onShadow, true);
         scan(sr);
+        runBg();
     };
+    // Sent by shadow.js as soon as the page creates a shadow root, before anything is put in it.
+    const onShadow = (e) => enterShadow(e.composedPath()[0]);
+    document.addEventListener("hb-shadow", onShadow, true);
 
-    const onLoad = (e) => {
-        if (e.target instanceof HTMLImageElement) {
-            const st = state.get(e.target);
-            if (st && !st.found && tiny(e.target)) state.delete(e.target);
-            checkImage(e.target);
+    const onLoad = ({ target: el }) => {
+        if (isImg(el)) {
+            const st = state.get(el);
+            if (st) st.waiting = false;
+            checkImage(el);
+        } else if (el.localName === "link") {
+            queueBg(el.getRootNode());
+            runBg();
         }
     };
 
     new MutationObserver(onMutations).observe(document, WATCH);
     document.addEventListener("load", onLoad, true);
+    document.addEventListener("error", onLoad, true);
     chrome.storage.local.get("settings").then(({ settings: s }) => applySettings(s));
     chrome.storage.onChanged.addListener((c) => c.settings && applySettings(c.settings.newValue));
     chrome.runtime.onMessage.addListener((msg, _, reply) => {

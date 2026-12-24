@@ -2,7 +2,7 @@
     "manifest_version": 3,
     "name": "Haram Blur ++",
     "description": "Blurs every image and video before it is shown, and only reveals what the on-device detector has cleared.",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "minimum_chrome_version": "148",
     "message_serialization": "structured_clone",
     "permissions": ["storage", "offscreen", "declarativeNetRequest"],
@@ -22,10 +22,19 @@
             "js": ["src/settings.js", "src/video.js", "src/content.js"],
             "run_at": "document_start",
             "all_frames": true,
-            "match_about_blank": true
+            "match_about_blank": true,
+            "match_origin_as_fallback": true
+        },
+        {
+            "matches": ["https://*/*", "http://*/*"],
+            "js": ["src/shadow.js"],
+            "world": "MAIN",
+            "run_at": "document_start",
+            "all_frames": true,
+            "match_about_blank": true,
+            "match_origin_as_fallback": true
         }
     ],
-    "web_accessible_resources": [{ "resources": ["src/blur.css"], "matches": ["<all_urls>"] }],
     "declarative_net_request": {
         "rule_resources": [{ "id": "media_cors", "enabled": true, "path": "src/media-cors.json" }]
     }

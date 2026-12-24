@@ -70,3 +70,65 @@ HB.drawCovered = (g, src, W, H, boxes, s, pad = 0.1) => {
         g.drawImage(t.canvas, 0, 0, cw, ch, l, u, w, h);
     }
 };
+
+// Same rules as blur.css, for shadow roots. Kept as text so that they apply at once.
+HB.SHADOW_CSS = `
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) :is(img, svg image, input[type="image" i], object, embed):not([data-hb="ok"], [data-hb="peek"]),
+:host-context(html:not([data-hb-off]):not([data-hb-novid])) video:not([data-hb="live"], [data-hb="ok"]),
+canvas.hb-screen[data-hb-dirty] {
+    filter: blur(var(--hb-blur, 24px)) grayscale(var(--hb-gray, 1)) !important;
+    transition: none !important;
+}
+
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [style*="url("]:not(img, video, image, input, object, embed, [data-hb="ok"]) {
+    background-image: none !important;
+    border-image-source: none !important;
+}
+
+/* Pictures set by the site's style sheets, found by content.js. */
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-bg]:not([data-hb-bg="ok"]),
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-bg]:not([data-hb-bg="ok"])::before,
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-bg]:not([data-hb-bg="ok"])::after {
+    background-image: none !important;
+    border-image-source: none !important;
+}
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-bg]:not([data-hb-bg="ok"])::before,
+:host-context(html:not([data-hb-off]):not([data-hb-noimg])) [data-hb-bg]:not([data-hb-bg="ok"])::after {
+    filter: blur(var(--hb-blur, 24px)) grayscale(var(--hb-gray, 1)) !important;
+}
+
+:host-context(html[data-hb-hover]:not([data-hb-off]):not([data-hb-noimg])) :is(img, svg image)[data-hb="no"]:hover {
+    filter: none !important;
+    transition: filter 0.3s ease 0.8s !important;
+}
+
+/* The real picture is pushed outside its own box: it is never visible, while native controls and
+   clicks keep working. The checked, delayed picture is drawn on canvas.hb-screen underneath. */
+:host-context(html:not([data-hb-off]):not([data-hb-novid])) video[data-hb="live"] {
+    object-fit: none !important;
+    object-position: -100000px 0 !important;
+    background: transparent !important;
+}
+:host-context(html:not([data-hb-off]):not([data-hb-novid])) video[data-hb="live"]::backdrop {
+    background: transparent !important;
+}
+canvas.hb-screen {
+    pointer-events: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+}
+canvas.hb-full {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    max-width: none !important;
+    max-height: none !important;
+    background: #000 !important;
+    object-fit: contain !important;
+}
+canvas.hb-full:not([data-hb-show]) {
+    visibility: hidden !important;
+}
+`;

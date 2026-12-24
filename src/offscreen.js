@@ -6,6 +6,7 @@ const VIDEO_BUDGET_MS = 45;
 const FLOOR = 0.015; // below every sensitivity level
 const SAME = 0.7;
 const CACHE_MAX = 4000;
+const CACHE_MS = 10 * 60 * 1000; // the same address may serve another image later
 
 ort.env.wasm.wasmPaths = url("vendor/");
 ort.env.wasm.numThreads = self.crossOriginIsolated
@@ -131,7 +132,14 @@ const pump = async () => {
     if (busy) return;
     busy = true;
     await ready.catch(() => {});
-    for (let job; (job = videoJobs.shift() || imageJobs.shift()); ) {
+    // Videos first, but never two in a row while an image is waiting.
+    let afterVideo = false;
+    const next = () => {
+        const list = (afterVideo && imageJobs.length) || !videoJobs.length ? imageJobs : videoJobs;
+        afterVideo = list === videoJobs;
+        return list.shift();
+    };
+    for (let job; (job = next()); ) {
         try {
             job.done(await job.run());
         } catch (e) {
@@ -165,19 +173,87 @@ const analyseBitmap = async (bmp) => {
     return s;
 };
 
-const load = async ({ src, blob }) => {
-    if (blob) return blob;
-    const res = await fetch(src, { credentials: "include", cache: "force-cache" });
+// Null when the address holds something else than an image and the caller accepts that.
+const load = async ({ src, blob, any }) => {
+    if (blob) return any && !/^image\//.test(blob.type) ? null : blob;
+    const stop = new AbortController();
+    const res = await fetch(src, { credentials: "include", cache: "force-cache", signal: stop.signal });
     if (!res.ok) throw new Error("HTTP " + res.status);
+    if (any && !/^image\//.test(res.headers.get("content-type") || "")) {
+        stop.abort();
+        return null;
+    }
     return res.blob();
+};
+
+// An SVG file can hold a photo: draw it to look at it.
+const drawSvg = async (blob) => {
+    const address = URL.createObjectURL(blob);
+    try {
+        const img = new Image();
+        img.src = address;
+        await img.decode();
+        const k = IMAGE_SIZE / Math.max(img.naturalWidth || 1, img.naturalHeight || 1);
+        const c = new OffscreenCanvas(
+            Math.max(1, Math.round((img.naturalWidth || IMAGE_SIZE) * k)),
+            Math.max(1, Math.round((img.naturalHeight || IMAGE_SIZE) * k))
+        );
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        return c.transferToImageBitmap();
+    } finally {
+        URL.revokeObjectURL(address);
+    }
+};
+
+// Pictures to look at in a file: one, or several spread over an animation.
+const MAX_LOOKS = 8;
+const picturesOf = async (blob) => {
+    if (/^image\/(gif|webp|png|apng|avif)/.test(blob.type) && (await ImageDecoder.isTypeSupported(blob.type))) {
+        const dec = new ImageDecoder({ data: await blob.arrayBuffer(), type: blob.type });
+        try {
+            await dec.tracks.ready;
+            await dec.completed; // the number of pictures is only known at the end
+            const n = dec.tracks.selectedTrack?.frameCount || 1;
+            if (n > 1) {
+                const out = [];
+                const looks = Math.min(n, MAX_LOOKS);
+                for (let i = 0; i < looks; i++) {
+                    const { image } = await dec.decode({ frameIndex: Math.floor((i * n) / looks) });
+                    out.push(await createImageBitmap(image));
+                    image.close();
+                }
+                return out;
+            }
+        } catch (e) {
+            console.warn("HB animation not decoded", e);
+        } finally {
+            dec.close();
+        }
+    }
+    return [await createImageBitmap(blob)];
 };
 
 const analyseImage = async (msg) => {
     const blob = await load(msg);
-    if (/svg/.test(blob.type)) return { boxes: [], x: 0 };
-    const bmp = await createImageBitmap(blob);
+    if (!blob) return { boxes: [], x: 0 };
+    let pictures;
+    if (/svg/.test(blob.type)) {
+        if (!/<(\w+:)?image|foreignObject/i.test(await blob.text())) return { boxes: [], x: 0 };
+        pictures = [await drawSvg(blob)];
+    } else pictures = await picturesOf(blob);
+    const { width: w, height: h } = pictures[0];
+    const all = [];
+    for (const bmp of pictures) {
+        all.push(await enqueue(imageJobs, () => analyseBitmap(bmp)));
+        bmp.close();
+    }
+    return { boxes: all.flatMap((f) => f.boxes), x: Math.max(...all.map((f) => f.x)), w: /svg/.test(blob.type) ? 0 : w, h };
+};
+
+const analysePixels = async ({ px, w, h }) => {
+    const bmp = await createImageBitmap(new ImageData(px, w, h));
     try {
-        return await enqueue(imageJobs, () => analyseBitmap(bmp));
+        return { ...(await enqueue(imageJobs, () => analyseBitmap(bmp))), w, h };
     } finally {
         bmp.close();
     }
@@ -186,8 +262,9 @@ const analyseImage = async (msg) => {
 const imageScores = (msg) => {
     if (msg.blob) return analyseImage(msg);
     let p = cache.get(msg.src);
-    if (!p) {
+    if (!p || p.at < Date.now() - CACHE_MS) {
         p = analyseImage(msg);
+        p.at = Date.now();
         cache.set(msg.src, p);
         p.catch(() => cache.delete(msg.src));
         if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
@@ -199,6 +276,7 @@ const imageScores = (msg) => {
 const handlers = {
     "hb-info": async () => ({ ...info }),
     "hb-image": async (m) => ({ found: await imageScores(m) }),
+    "hb-pixels": async (m) => ({ found: await analysePixels(m) }),
     "hb-frame": async ({ px, w, h }) => {
         const pad = (n) => Math.ceil(n / 32) * 32;
         const found = await enqueue(videoJobs, () =>
